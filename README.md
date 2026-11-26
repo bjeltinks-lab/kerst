@@ -37,14 +37,14 @@ Opnieuw draaien met een nieuwe token houdt dezelfde wachtwoorden en laat de trek
 ## Hoe het werkt
 - **Inloggen:** de browser probeert met je wachtwoord jouw stukje uit `users.json` te ontsleutelen (PBKDF2 + AES-GCM). Lukt dat, dan heb je de token en kan de app in `kerst-data` lezen en schrijven. Een fout wachtwoord ontsleutelt niets.
 - **Tegelijk trekken:** elke schrijfactie stuurt de versie mee die de app gelezen heeft. Heeft iemand anders intussen geschreven, dan weigert GitHub. De app leest dan opnieuw en kiest opnieuw. Twee mensen kunnen dus nooit dezelfde naam krijgen. Getest met 10 mensen tegelijk.
-- De laatste persoon kan nooit alleen zichzelf overhouden.
-- **Opnieuw trekken:** je oude naam gaat terug in de pot en je krijgt een andere. Is er geen andere naam meer over, dan houd je je oude naam.
+- **2 namen per persoon:** iedereen trekt 2 namen (`PER_PERSON` in `index.html`) en elke naam wordt precies 2 keer getrokken. Nooit jezelf, nooit twee keer dezelfde. Bij elke trekking rekent de app na of iedereen daarna nog rond kan, dus niemand blijft vastzitten.
+- **Opnieuw trekken:** per getrokken naam. Die naam gaat terug in de pot en je krijgt een andere. Is er geen andere naam meer mogelijk, dan houd je je oude naam.
 - Minimaal aantal wensen: `MIN_WISHES` bovenin het script in `index.html` (nu 5 van de 10).
 
 ## Beheer (in de repo `kerst-data` op github.com)
-- **Wie heeft wie (spoiler!):** open `draws.json`.
+- **Wie heeft wie (spoiler!):** open `draws.json`. Formaat: `{"version": 2, "draws": {"Naam": [{"drawn": "...", "at": "..."}, ...]}}`. Een `draws.json` zonder `"version": 2` (het oude formaat met 1 naam) telt als lege pot.
 - **Iemand opnieuw laten trekken:** bewerk `draws.json` en haal diens regel weg.
-- **Alles resetten:** zet `draws.json` op `{"draws": {}}`.
+- **Alles resetten:** zet `draws.json` op `{"version": 2, "draws": {}}`. Verlanglijstjes (`members/`) blijven staan.
 - **Iemand uitsluiten:** maak een nieuwe token en draai `maak-accounts.mjs` opnieuw. De oude token trek je in op GitHub.
 
 ## Eerlijk is eerlijk

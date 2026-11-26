@@ -75,16 +75,55 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 class ApiError extends Error { constructor(msg, session) { super(msg); this.session = session; } }
 
-/* Kiest een willekeurige naam voor `me` uit de ongetrokken namen.
-   draws = { trekker: { drawn, at } }. Voorkomt dat de laatste trekker
-   alleen zichzelf overhoudt. Geeft null als er niets mogelijk is. */
-function pickName(names, draws, me, exclude) {
-  const taken = Object.values(draws).map((d) => d.drawn);
-  const left = names.filter((n) => n !== me && !draws[n]);
-  if (left.length === 1 && taken.indexOf(left[0]) < 0) return left[0] !== exclude ? left[0] : null;
-  const pool = names.filter((n) => n !== me && n !== exclude && taken.indexOf(n) < 0);
-  return pool.length ? pool[Math.floor(Math.random() * pool.length)] : null;
+const PER_PERSON = 2;       // iedereen trekt 2 namen, elke naam wordt 2 keer getrokken
+const DRAWS_VERSION = 2;    // oudere draws.json (1 naam per persoon) telt niet meer mee
+
+/* draws = { trekker: [ { drawn, at }, ... ] } */
+const picksOf = (draws) => { const p = {}; Object.keys(draws).forEach((k) => { p[k] = (draws[k] || []).map((d) => d.drawn); }); return p; };
+const timesDrawn = (picks, n) => Object.values(picks).reduce((s, l) => s + (l.indexOf(n) >= 0 ? 1 : 0), 0);
+
+/* Kan iedereen de rest van zijn namen nog krijgen? (max-flow: trekkers → namen) */
+function feasible(names, picks) {
+  const N = names.length, S = 2 * N, T = 2 * N + 1, V = 2 * N + 2;
+  const cap = Array.from({ length: V }, () => new Array(V).fill(0));
+  let total = 0;
+  for (let i = 0; i < N; i++) {
+    const d = names[i], mine = picks[d] || [], need = PER_PERSON - mine.length;
+    if (need < 0) return false;
+    cap[S][i] = need; total += need;
+    for (let j = 0; j < N; j++) if (names[j] !== d && mine.indexOf(names[j]) < 0) cap[i][N + j] = 1;
+    const left = PER_PERSON - timesDrawn(picks, d);
+    if (left < 0) return false;
+    cap[N + i][T] = left;
+  }
+  let flow = 0;
+  for (;;) {
+    const prev = new Array(V).fill(-1); prev[S] = S;
+    const q = [S];
+    while (q.length && prev[T] < 0) { const u = q.shift(); for (let v = 0; v < V; v++) if (prev[v] < 0 && cap[u][v] > 0) { prev[v] = u; q.push(v); } }
+    if (prev[T] < 0) break;
+    let f = Infinity;
+    for (let v = T; v !== S; v = prev[v]) f = Math.min(f, cap[prev[v]][v]);
+    for (let v = T; v !== S; v = prev[v]) { cap[prev[v]][v] -= f; cap[v][prev[v]] += f; }
+    flow += f;
+  }
+  return flow === total;
 }
+
+/* Kiest een willekeurige naam voor `me`: niet jezelf, niet een naam die je al hebt,
+   niet een naam die al 2 keer getrokken is, en zo dat iedereen daarna nog rond kan.
+   Geeft null als er niets mogelijk is. */
+function pickName(names, draws, me, exclude) {
+  const picks = picksOf(draws), mine = picks[me] || [];
+  if (mine.length >= PER_PERSON) return null;
+  const pool = names.filter((n) => n !== me && n !== exclude && mine.indexOf(n) < 0 && timesDrawn(picks, n) < PER_PERSON);
+  for (let i = pool.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [pool[i], pool[j]] = [pool[j], pool[i]]; }
+  const ok = pool.find((c) => feasible(names, Object.assign({}, picks, { [me]: mine.concat(c) })));
+  if (ok) return ok;
+  // alleen als het toch al niet meer rond te krijgen is (bv. iemand met de hand toegevoegd): pak gewoon iets
+  return feasible(names, picks) ? null : (pool[0] || null);
+}
+const readDraws = (file) => (file && file.version === DRAWS_VERSION && file.draws) || {};
 const emptyMember = (name) => ({ name, photo: null, wishes: [], profile_done: false, tour_done: false });
 
 /* ---------------- GitHub-backend ---------------- */
@@ -156,11 +195,10 @@ const memberPath = (n) => 'members/' + encodeURIComponent(n) + '.json';
 async function getMember(n) { const { data } = await ghGet(memberPath(n)); return Object.assign(emptyMember(n), data || {}, { name: n }); }
 
 async function stateFor(me, knownDraws, knownMe) {
-  const [m, draws] = await Promise.all([knownMe || getMember(me), knownDraws || ghGet('draws.json').then((r) => (r.data && r.data.draws) || {})]);
-  const d = draws[me];
-  let draw = null;
-  if (d) { const o = await getMember(d.drawn); draw = { name: d.drawn, photo: o.photo, wishes: o.wishes, drawn_at: d.at }; }
-  return { me: m, names: allNames(), draw };
+  const [m, draws] = await Promise.all([knownMe || getMember(me), knownDraws || ghGet('draws.json').then((r) => readDraws(r.data))]);
+  const mine = draws[me] || [];
+  const list = await Promise.all(mine.map(async (d) => { const o = await getMember(d.drawn); return { name: d.drawn, photo: o.photo, wishes: o.wishes, drawn_at: d.at }; }));
+  return { me: m, names: allNames(), draws: list };
 }
 
 async function updateMe(change) {
@@ -169,22 +207,26 @@ async function updateMe(change) {
   return stateFor(me, null, Object.assign(emptyMember(me), m));
 }
 
-async function doDraw(redraw) {
+/* redrawIdx = null: volgende naam trekken; anders die naam opnieuw trekken */
+async function doDraw(redrawIdx) {
   const me = session().name;
   await loadUsers();
   let fail = null;
-  const result = await ghUpdate('draws.json', () => ({ draws: {} }), (file) => {
-    const draws = Object.assign({}, file.draws);
-    if (!redraw && draws[me]) return undefined;           // al getrokken: niks veranderen
-    const old = draws[me] && draws[me].drawn;
-    delete draws[me];                                     // oude naam terug in de pot
-    const p = pickName(allNames(), draws, me, redraw ? old : null);
-    if (!p) { fail = redraw && old ? 'Er is geen andere naam meer over, je houdt ' + old : 'Er zitten geen namen meer in de pot'; return undefined; }
-    draws[me] = { drawn: p, at: new Date().toISOString() };
-    return { draws };
+  const result = await ghUpdate('draws.json', () => ({ version: DRAWS_VERSION, draws: {} }), (file) => {
+    const draws = Object.assign({}, readDraws(file));     // oud formaat → lege pot
+    const mine = (draws[me] || []).slice();
+    const redraw = redrawIdx != null && mine[redrawIdx];
+    if (!redraw && mine.length >= PER_PERSON) return undefined;  // al klaar: niks veranderen
+    const old = redraw ? mine.splice(redrawIdx, 1)[0].drawn : null;  // oude naam terug in de pot
+    draws[me] = mine;
+    const p = pickName(allNames(), draws, me, old);
+    if (!p) { fail = old ? 'Er is geen andere naam meer over, je houdt ' + old : 'Er zitten geen namen meer in de pot'; return undefined; }
+    const entry = { drawn: p, at: new Date().toISOString() };
+    if (redraw) mine.splice(redrawIdx, 0, entry); else mine.push(entry);
+    return { version: DRAWS_VERSION, draws };
   }, 'trekking');
   if (fail) throw new ApiError(fail);
-  return stateFor(me, result.draws);
+  return stateFor(me, readDraws(result));
 }
 
 const github = {
@@ -208,8 +250,8 @@ const github = {
     });
   },
   tourDone() { return updateMe((m) => { m.tour_done = true; }); },
-  draw() { return doDraw(false); },
-  redraw() { return doDraw(true); }
+  draw() { return doDraw(null); },
+  redraw(idx) { return doDraw(idx); }
 };
 
 /* ---------------- demo-backend (localStorage) ---------------- */
@@ -223,12 +265,13 @@ const demo = {
       db = { members: {}, draws: {} };
       DEMO_NAMES.forEach((n) => { db.members[n] = Object.assign(emptyMember(n), { wishes: DEMO_WISHES.slice().sort(() => Math.random() - .5), profile_done: true, tour_done: true }); });
     }
+    if (db.version !== DRAWS_VERSION) { db.version = DRAWS_VERSION; db.draws = {}; }
     return db;
   },
   save(db) { store.set('kerst-demo-db', JSON.stringify(db)); },
   stateFor(db, me) {
-    const d = db.draws[me];
-    return { me: Object.assign({}, db.members[me]), names: DEMO_NAMES.slice(), draw: d ? { name: d.drawn, photo: db.members[d.drawn].photo, wishes: db.members[d.drawn].wishes, drawn_at: d.at } : null };
+    const list = (db.draws[me] || []).map((d) => ({ name: d.drawn, photo: db.members[d.drawn].photo, wishes: db.members[d.drawn].wishes, drawn_at: d.at }));
+    return { me: Object.assign({}, db.members[me]), names: DEMO_NAMES.slice(), draws: list };
   },
   async run(fn) {
     await sleep(250);
@@ -254,14 +297,24 @@ const demo = {
   state() { return this.run(() => null); },
   saveProfile(wishes, photo) { return this.run((db, me) => { const m = db.members[me]; m.wishes = wishes.slice(0, 10); if (photo != null) m.photo = photo || null; m.profile_done = true; }); },
   tourDone() { return this.run((db, me) => { db.members[me].tour_done = true; }); },
-  draw() { return this.run((db, me) => { if (db.draws[me]) return; const p = pickName(DEMO_NAMES, db.draws, me, null); if (!p) return 'Er zitten geen namen meer in de pot'; db.draws[me] = { drawn: p, at: new Date().toISOString() }; }); },
-  redraw() {
+  draw() {
     return this.run((db, me) => {
-      const old = db.draws[me] && db.draws[me].drawn;
-      const rest = Object.assign({}, db.draws); delete rest[me];
-      const p = pickName(DEMO_NAMES, rest, me, old);
-      if (!p) return 'Er is geen andere naam meer over, je houdt ' + (old || 'je huidige naam');
-      db.draws[me] = { drawn: p, at: new Date().toISOString() };
+      const mine = db.draws[me] || [];
+      if (mine.length >= PER_PERSON) return;
+      const p = pickName(DEMO_NAMES, db.draws, me, null);
+      if (!p) return 'Er zitten geen namen meer in de pot';
+      db.draws[me] = mine.concat({ drawn: p, at: new Date().toISOString() });
+    });
+  },
+  redraw(idx) {
+    return this.run((db, me) => {
+      const mine = (db.draws[me] || []).slice();
+      if (!mine[idx]) return 'Er is niets om opnieuw te trekken';
+      const old = mine.splice(idx, 1)[0].drawn;
+      const p = pickName(DEMO_NAMES, Object.assign({}, db.draws, { [me]: mine }), me, old);
+      if (!p) return 'Er is geen andere naam meer over, je houdt ' + old;
+      mine.splice(idx, 0, { drawn: p, at: new Date().toISOString() });
+      db.draws[me] = mine;
     });
   }
 };
@@ -382,7 +435,8 @@ class App extends Component {
       screen: 'boot', data: null, busy: false, toast: '', loginErr: '',
       name: store.get('kerst-last-name') || '', pass: '',
       vals: Array(MAX_WISHES).fill(''), photo: null, photoChanged: false, editing: false,
-      step: 0, count: 0, phase: 'shake', picked: '', mode: 'draw', sheet: false, fromLogin: false
+      step: 0, count: 0, phase: 'shake', picked: '', pickedIdx: 0, mode: 'draw', sheet: false, fromLogin: false,
+      sel: 0, potKey: 0
     };
   }
 
@@ -409,11 +463,11 @@ class App extends Component {
   nextScreen(data) {
     if (!data.me.profile_done) return 'wens';
     if (!data.me.tour_done) return 'tour';
-    return data.draw ? 'profiel' : 'pot';
+    return data.draws.length >= PER_PERSON ? 'profiel' : 'pot';
   }
   route(data, viaLogin) {
     const wishes = Array(MAX_WISHES).fill('').map((_, i) => data.me.wishes[i] || '');
-    const base = { data, busy: false, vals: wishes, photo: data.me.photo, photoChanged: false, editing: false, sheet: false, count: 0, phase: 'shake', mode: 'draw' };
+    const base = { data, busy: false, vals: wishes, photo: data.me.photo, photoChanged: false, editing: false, sheet: false, count: 0, phase: 'shake', mode: 'draw', sel: 0 };
     this.setState(Object.assign(base, viaLogin ? { screen: 'welkom', fromLogin: true } : { screen: this.nextScreen(data) }));
   }
 
@@ -460,7 +514,7 @@ class App extends Component {
   tourNext = () => {
     if (this.state.step < 3) return this.setState({ step: this.state.step + 1 });
     this.setState({ busy: true });
-    api.tourDone().then((data) => this.setState({ data, busy: false, screen: data.draw ? 'profiel' : 'pot', count: 0, phase: 'shake', mode: 'draw' })).catch((e) => this.fail(e));
+    api.tourDone().then((data) => this.setState({ data, busy: false, screen: this.nextScreen(data), count: 0, phase: 'shake', mode: 'draw' })).catch((e) => this.fail(e));
   };
 
   shake = () => {
@@ -471,11 +525,12 @@ class App extends Component {
     this.setState({ count: next });
     if (next < 3) return;
     this.setState({ busy: true });
-    const req = S.mode === 'redraw' ? api.redraw() : api.draw();
+    const req = S.mode === 'redraw' ? api.redraw(S.sel) : api.draw();
     // deksel draait eraf terwijl de server trekt; daarna pas de kijk in de pot
     this.later(950, () => this.setState({ phase: 'lift' }));
     Promise.all([req, sleep(950 + 1750)]).then(([data]) => {
-      this.setState({ data, picked: data.draw.name, phase: 'above', busy: false });
+      const idx = S.mode === 'redraw' ? Math.min(S.sel, data.draws.length - 1) : data.draws.length - 1;
+      this.setState({ data, picked: data.draws[idx].name, pickedIdx: idx, phase: 'above', busy: false });
       this.later(1950, () => this.setState({ phase: 'float' }));
       this.later(3950, () => this.setState({ phase: 'open' }));
       if (navigator.vibrate) try { navigator.vibrate(20); } catch (e) {}
@@ -485,11 +540,12 @@ class App extends Component {
       this.fail(e);
       if (!e.session) {
         // mislukt: oude staat ophalen en terug naar waar je was
-        api.state().then((data) => this.setState({ data, count: 0, phase: 'shake', mode: 'draw', screen: data.draw ? 'profiel' : 'pot' })).catch(() => this.setState({ count: 0 }));
+        api.state().then((data) => this.setState({ data, count: 0, phase: 'shake', mode: 'draw', screen: this.nextScreen(data), potKey: this.state.potKey + 1 })).catch(() => this.setState({ count: 0 }));
       }
     });
   };
-  toProfiel = () => { this.clearTimers(); this.setState({ screen: 'profiel', phase: 'shake', count: 0, mode: 'draw' }); };
+  toProfiel = () => { this.clearTimers(); this.setState({ screen: 'profiel', phase: 'shake', count: 0, mode: 'draw', sel: this.state.pickedIdx }); };
+  nextLot = () => { this.clearTimers(); this.setState({ count: 0, phase: 'shake', mode: 'draw', picked: '', potKey: this.state.potKey + 1 }); };
   redraw = () => this.setState({ sheet: false, screen: 'pot', count: 0, phase: 'shake', mode: 'redraw', picked: '' });
   cancelRedraw = () => this.setState({ screen: 'profiel', mode: 'draw', count: 0 });
   resetDemo = () => { store.del('kerst-demo-db'); store.del(TOKEN_KEY); location.reload(); };
@@ -521,7 +577,7 @@ class App extends Component {
     <${Bow} size=${112} />
     <div style="${EYEBROW}">Familie · Kerst 2026</div>
     <h1 style="margin: 0; font-size: 46px; line-height: 1; ${SERIF}">Lootjes <span style="font-style: italic; color: ${C.gold}">trekken</span></h1>
-    <p style="margin: 0; font-size: 15px; line-height: 1.5; color: ${C.rose}; max-width: 280px">Log in met je naam en wachtwoord om je lootje te trekken.</p>
+    <p style="margin: 0; font-size: 15px; line-height: 1.5; color: ${C.rose}; max-width: 280px">Log in met je naam en wachtwoord om je lootjes te trekken.</p>
   </div>
   <form onSubmit=${this.login} style="display: flex; flex-direction: column; gap: 14px; padding: 22px; background: rgba(0,0,0,.22); border: 1px solid ${C.line}; border-radius: 28px">
     <label style="display: flex; flex-direction: column; gap: 8px; font-size: 13px; font-weight: 600">Naam
@@ -551,8 +607,10 @@ class App extends Component {
   </h1>
   <${Burst} x=${195} y=${420} delay=${0.9 + letters.length * 0.07} />
   <p style="margin: 22px 0 0; font-size: 16px; line-height: 1.55; color: ${C.rose}; max-width: 300px; animation: fadeup .6s ease-out 1.5s both">${first
-    ? `Fijn dat je er bent. Zet eerst minimaal ${MIN_WISHES} wensen op je verlanglijstje, dan weet wie jou trekt wat je leuk vindt.`
-    : (S.data.draw ? `Je lootje ligt nog voor je klaar. Benieuwd wat ${S.data.draw.name} wil hebben?` : 'De pot staat klaar. Tijd om te schudden!')}</p>
+    ? `Fijn dat je er bent. Zet eerst minimaal ${MIN_WISHES} wensen op je verlanglijstje, dan weten de twee mensen die jou trekken wat je leuk vindt.`
+    : (S.data.draws.length >= PER_PERSON ? `Je lootjes liggen nog voor je klaar. Benieuwd wat ${S.data.draws[0].name} en ${S.data.draws[1].name} willen hebben?`
+      : S.data.draws.length ? 'Je hebt al één lootje. Tijd voor je tweede!'
+      : 'Nieuw: iedereen trekt dit jaar 2 namen! Je verlanglijstje is bewaard. De pot staat klaar.')}</p>
   <button type="button" onClick=${this.afterWelkom} style="${BTN}; margin-top: auto; width: 100%; position: relative; animation: fadeup .6s ease-out 1.8s both">${first ? 'Maak mijn verlanglijstje' : 'Verder'}
     <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"></path><path d="M13 6l6 6-6 6"></path></svg>
   </button>
@@ -596,10 +654,10 @@ class App extends Component {
     const S = this.state, me = S.data.me;
     const example = S.data.names.find((n) => n !== me.name) || 'Nikola';
     const steps = [
-      { title: 'Dit is de lootjespot', body: `Alle ${S.data.names.length} namen zitten erin. Wie al door een ander getrokken is, kun je niet krijgen, maar dat zie je niet: het blijft een verrassing.`, spot: [108, 73, 244, 294] },
-      { title: 'Schud 3 keer', body: 'Tik op de pot om te schudden. Bij de derde keer springt er een lootje uit.', spot: [398, 146, 98, 34] },
-      { title: 'Jouw getrokken naam', body: `Bijvoorbeeld ${example}: je ziet de foto en het verlanglijstje van wie je hebt. Dit blijft staan, elke keer dat je inlogt.`, spot: [432, 14, 362, 88] },
-      { title: 'Toch iemand anders?', body: 'Met Opnieuw trekken gaat je naam terug in de pot en krijg je een nieuwe uit de ongetrokken namen.', spot: [516, 14, 362, 68] }
+      { title: 'Dit is de lootjespot', body: `Alle ${S.data.names.length} namen zitten erin, en iedereen trekt er 2. Zo krijgt ook iedereen 2 cadeaus. Wie je krijgt, blijft een verrassing.`, spot: [108, 73, 244, 294] },
+      { title: 'Schud 3 keer', body: 'Tik op de pot om te schudden. Bij de derde keer springt er een lootje uit. Dat doe je twee keer.', spot: [398, 146, 98, 34] },
+      { title: 'Jouw getrokken namen', body: `Bijvoorbeeld ${example}: je ziet de foto en het verlanglijstje van wie je hebt. Dit blijft staan, elke keer dat je inlogt.`, spot: [432, 14, 362, 88] },
+      { title: 'Toch iemand anders?', body: 'Met Opnieuw trekken gaat die naam terug in de pot en krijg je er een andere voor terug.', spot: [516, 14, 362, 68] }
     ];
     const st = steps[S.step], [t, l, w, h] = st.spot;
     const ease = '.55s cubic-bezier(.4,0,.2,1)';
@@ -655,13 +713,17 @@ class App extends Component {
     const lotT = floating ? 'translateY(-250px) rotateX(90deg) rotateZ(0deg)' : 'translateY(132px) rotateX(90deg) rotateZ(-24deg)';
     const picked = S.picked;
     const lotName = `display: flex; align-items: center; justify-content: center; font-family: Caveat, cursive; font-weight: 600; font-size: ${picked.length > 7 ? 46 : 58}px; color: ${C.wine}`;
+    // tijdens shake/lift is data nog van vóór deze trekking, daarna al bijgewerkt
+    const second = S.mode !== 'redraw' && (ph === 'shake' || ph === 'lift' ? S.data.draws.length >= 1 : S.pickedIdx >= 1);
+    const more = S.mode !== 'redraw' && S.data.draws.length < PER_PERSON;
     return html`
-<div style="position: absolute; inset: 0; padding: 52px 24px 28px; box-sizing: border-box; display: flex; flex-direction: column; align-items: center; animation: fadein .35s both">
+<div key=${'pot' + S.potKey} style="position: absolute; inset: 0; padding: 52px 24px 28px; box-sizing: border-box; display: flex; flex-direction: column; align-items: center; animation: fadein .35s both">
   <${Header} me=${S.data.me} onMe=${this.editWens} right=${S.mode === 'redraw' && ph === 'shake' && c === 0 ? html`<button type="button" onClick=${this.cancelRedraw} style="height: 34px; padding: 0 14px; border-radius: 99px; border: 1px solid ${C.line}; background: transparent; color: ${C.cream}; font: 600 12px 'DM Sans', sans-serif; cursor: pointer">Annuleren</button>` : (ph !== 'shake' || c > 0 ? html`<span></span>` : null)} />
   <div style="height: 34px; margin-top: 14px; display: flex; align-items: center; justify-content: center; text-align: center">
-    ${ph === 'open' ? html`<div style="${EYEBROW}; animation: fadeup .6s ease-out .5s both">Jij hebt getrokken</div>`
+    ${ph === 'open' ? html`<div style="${EYEBROW}; animation: fadeup .6s ease-out .5s both">${S.mode === 'redraw' ? 'Jij hebt getrokken' : 'Lootje ' + (S.pickedIdx + 1) + ' van ' + PER_PERSON}</div>`
       : S.mode === 'redraw' ? html`<p style="margin: 0; font-size: 14px; color: ${C.rose}">Opnieuw trekken · je krijgt een <strong style="color: ${C.gold}">nieuwe naam</strong></p>`
-      : html`<p style="margin: 0; font-size: 14px; color: ${C.rose}">Alle <strong style="color: ${C.gold}">${names.length} namen</strong> zitten in de pot</p>`}
+      : second ? html`<p style="margin: 0; font-size: 14px; color: ${C.rose}">Nu je <strong style="color: ${C.gold}">tweede lootje</strong></p>`
+      : html`<p style="margin: 0; font-size: 14px; color: ${C.rose}">Alle <strong style="color: ${C.gold}">${names.length} namen</strong> zitten in de pot · je trekt er <strong style="color: ${C.gold}">${PER_PERSON}</strong></p>`}
   </div>
   <div style="position: relative; width: 342px; height: 450px; flex: none; perspective: 900px; perspective-origin: 50% 45%">
     <div aria-hidden="true" style="position: absolute; left: 0; top: 30px; width: 342px; height: 420px; border-radius: 50%; background: radial-gradient(ellipse, rgba(232,185,138,.16) 0%, rgba(232,185,138,0) 62%)"></div>
@@ -700,18 +762,25 @@ class App extends Component {
       <div style="display: flex; gap: 12px">${[0, 1, 2].map((k) => html`<span style="width: 16px; height: 16px; border-radius: 50%; border: 2px solid ${C.gold}; box-sizing: border-box; transition: background .2s; background: ${k < c ? C.gold : 'transparent'}"></span>`)}</div>
       <p role="status" style="margin: 12px 0 0; font-size: 16px; font-weight: 600; text-align: center; animation: hint 1.6s ease-in-out infinite">${hint}</p>
     </div>` : html`
-    <button type="button" onClick=${this.toProfiel} style="${BTN}; margin-top: auto; width: 100%; animation: fadeup .6s ease-out 1s both">Bekijk verlanglijstje van ${picked}</button>`}
+    ${more
+      ? html`<button type="button" onClick=${this.nextLot} style="${BTN}; margin-top: auto; width: 100%; animation: fadeup .6s ease-out 1s both">Trek je tweede lootje</button>`
+      : html`<button type="button" onClick=${this.toProfiel} style="${BTN}; margin-top: auto; width: 100%; animation: fadeup .6s ease-out 1s both">Bekijk verlanglijstje van ${picked}</button>`}`}
 </div>`;
   }
 
   renderProfiel() {
-    const S = this.state, d = S.data.draw;
-    if (!d) return null;
+    const S = this.state, all = S.data.draws;
+    if (!all.length) return null;
+    const sel = Math.min(S.sel, all.length - 1), d = all[sel];
     const wishes = (d.wishes || []).filter(Boolean);
     return html`
-<div style="position: absolute; inset: 0; padding: 52px 24px 24px; box-sizing: border-box; display: flex; flex-direction: column; gap: 16px; animation: fadein .35s both">
+<div style="position: absolute; inset: 0; padding: 52px 24px 24px; box-sizing: border-box; display: flex; flex-direction: column; gap: 14px; animation: fadein .35s both">
   <${Header} me=${S.data.me} onMe=${this.editWens} />
-  <div style="border-radius: 28px; padding: 20px; display: flex; align-items: center; gap: 16px; background: ${C.cream}; color: ${C.wine}; animation: cardin .5s ease-out both">
+  <div role="tablist" aria-label="Jouw getrokken namen" style="display: flex; gap: 8px">
+    ${all.map((p, i) => html`<button type="button" role="tab" aria-selected=${i === sel} onClick=${() => this.setState({ sel: i })} style="flex: 1; min-width: 0; height: 46px; padding: 0 12px 0 6px; border-radius: 999px; border: 1px solid ${i === sel ? C.gold : C.line}; background: ${i === sel ? 'rgba(232,185,138,.18)' : 'transparent'}; color: ${C.cream}; font: 600 14px 'DM Sans', sans-serif; display: flex; align-items: center; gap: 8px; cursor: pointer; transition: background .2s, border-color .2s">
+      <${Avatar} name=${p.name} photo=${p.photo} size=${34} font=${15} /><span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap">${p.name}</span></button>`)}
+  </div>
+  <div key=${'card' + sel} style="border-radius: 28px; padding: 20px; display: flex; align-items: center; gap: 16px; background: ${C.cream}; color: ${C.wine}; animation: cardin .5s ease-out both">
     <${Avatar} name=${d.name} photo=${d.photo} size=${84} font=${36} />
     <div style="display: flex; flex-direction: column; gap: 3px; min-width: 0">
       <span style="font-size: 12px; font-weight: 600; letter-spacing: .14em; text-transform: uppercase; color: #8A3B2A">Jij koopt voor</span>
@@ -723,7 +792,7 @@ class App extends Component {
   </div>
   <h2 style="margin: 4px 0 0; font-size: 14px; font-weight: 600; color: ${C.rose}">Verlanglijstje van ${d.name}</h2>
   ${wishes.length ? html`
-  <ol style="flex: 1; min-height: 0; overflow-y: auto; margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px">
+  <ol key=${'list' + sel} style="flex: 1; min-height: 0; overflow-y: auto; margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px">
     ${wishes.map((t, i) => html`
       <li style="flex: none; display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 6px 12px; box-sizing: border-box; font-size: 15px; line-height: 1.35; background: rgba(0,0,0,.22); border: 1px solid ${C.line}; border-radius: 28px; overflow-wrap: anywhere; animation: cardin .4s ease-out ${0.1 + i * 0.04}s both">
         <span style="flex: none; width: 24px; height: 24px; border-radius: 50%; border: 1px solid ${C.line}; color: ${C.gold}; font-size: 12px; font-weight: 600; display: flex; align-items: center; justify-content: center">${i + 1}</span>${t}
@@ -735,7 +804,7 @@ class App extends Component {
   </div>`}
   <button type="button" onClick=${() => this.setState({ sheet: true })} style="flex: none; height: 52px; border-radius: 999px; border: 2px solid ${C.gold}; background: transparent; color: ${C.cream}; font: 600 15px 'DM Sans', sans-serif; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 8px">
     <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="${C.gold}" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 15.5-6.2L21 8"></path><path d="M21 3v5h-5"></path><path d="M21 12a9 9 0 0 1-15.5 6.2L3 16"></path><path d="M3 21v-5h5"></path></svg>
-    Opnieuw trekken
+    ${d.name} opnieuw trekken
   </button>
   <div style="display: flex; justify-content: space-between">
     <button type="button" onClick=${this.logout} style="height: 44px; padding: 0 4px; border: 0; background: none; color: ${C.rose}; font: 500 13px 'DM Sans', sans-serif; text-decoration: underline; cursor: pointer">Uitloggen</button>
@@ -746,7 +815,7 @@ ${S.sheet ? html`
   <div onClick=${(e) => { if (e.target === e.currentTarget) this.setState({ sheet: false }); }} style="position: absolute; inset: 0; background: rgba(20,3,7,.78); display: flex; align-items: flex-end; animation: fadein .2s both">
     <div role="dialog" aria-label="Opnieuw trekken" style="width: 100%; background: ${C.cream}; color: ${C.wine}; border-radius: 28px 28px 0 0; padding: 26px 24px 30px; box-sizing: border-box; display: flex; flex-direction: column; gap: 12px; animation: sheet .35s cubic-bezier(.3,.8,.3,1) both">
       <h2 style="margin: 0; font-size: 26px; ${SERIF}">Opnieuw trekken?</h2>
-      <p style="margin: 0; font-size: 15px; line-height: 1.5; color: #6B3A34">${d.name} gaat terug in de pot. Je krijgt een nieuwe naam uit de namen die nog niemand heeft getrokken. Dit kun je niet ongedaan maken.</p>
+      <p style="margin: 0; font-size: 15px; line-height: 1.5; color: #6B3A34">${d.name} gaat terug in de pot en je krijgt er een andere naam voor terug.${all.length > 1 ? ' Je andere lootje blijft gewoon staan.' : ''} Dit kun je niet ongedaan maken.</p>
       <button type="button" onClick=${this.redraw} style="${BTN}; margin-top: 8px; background: ${C.wine}; color: ${C.cream}">Ja, trek opnieuw</button>
       <button type="button" onClick=${() => this.setState({ sheet: false })} style="height: 48px; border: 0; background: transparent; color: ${C.wine}; font: 600 15px 'DM Sans', sans-serif; cursor: pointer">Nee, ik houd ${d.name}</button>
     </div>
