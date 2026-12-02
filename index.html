@@ -64,6 +64,7 @@ const LIVE = !!CFG.dataRepo;
 const BRANCH = CFG.branch || 'main';
 const MIN_WISHES = 5;      // minimaal aantal wensen
 const MAX_WISHES = 10;
+const MAX_PRICE = 25;      // maximale prijs per cadeau, in euro
 const TOKEN_KEY = 'kerst-sessie';
 
 const store = {
@@ -124,6 +125,19 @@ function pickName(names, draws, me, exclude) {
   return feasible(names, picks) ? null : (pool[0] || null);
 }
 const readDraws = (file) => (file && file.version === DRAWS_VERSION && file.draws) || {};
+
+/* claims = { ontvanger: { wenstekst: koper } }. Een vinkje telt alleen zolang de koper
+   die ontvanger nog getrokken heeft (opnieuw getrokken = vinkjes vervallen vanzelf).
+   Geeft { wenstekst: 'me' | 'other' } voor wat `me` mag zien. */
+function claimsFor(claims, draws, me, recipient) {
+  const out = {}, list = claims[recipient] || {};
+  Object.keys(list).forEach((w) => {
+    const buyer = list[w];
+    if (!(draws[buyer] || []).some((d) => d.drawn === recipient)) return;
+    out[w] = buyer === me ? 'me' : 'other';
+  });
+  return out;
+}
 const emptyMember = (name) => ({ name, photo: null, wishes: [], profile_done: false, tour_done: false });
 
 /* ---------------- GitHub-backend ---------------- */
@@ -194,11 +208,40 @@ async function ghUpdate(path, fallback, change, message) {
 const memberPath = (n) => 'members/' + encodeURIComponent(n) + '.json';
 async function getMember(n) { const { data } = await ghGet(memberPath(n)); return Object.assign(emptyMember(n), data || {}, { name: n }); }
 
-async function stateFor(me, knownDraws, knownMe) {
-  const [m, draws] = await Promise.all([knownMe || getMember(me), knownDraws || ghGet('draws.json').then((r) => readDraws(r.data))]);
+const getDraws = () => ghGet('draws.json').then((r) => readDraws(r.data));
+const getClaims = () => ghGet('claims.json').then((r) => (r.data && r.data.claims) || {});
+
+async function stateFor(me, knownDraws, knownMe, knownClaims) {
+  const [m, draws, claims] = await Promise.all([knownMe || getMember(me), knownDraws || getDraws(), knownClaims || getClaims()]);
   const mine = draws[me] || [];
-  const list = await Promise.all(mine.map(async (d) => { const o = await getMember(d.drawn); return { name: d.drawn, photo: o.photo, wishes: o.wishes, drawn_at: d.at }; }));
+  const list = await Promise.all(mine.map(async (d) => { const o = await getMember(d.drawn); return { name: d.drawn, photo: o.photo, wishes: o.wishes, drawn_at: d.at, claims: claimsFor(claims, draws, me, d.drawn) }; }));
   return { me: m, names: allNames(), draws: list };
+}
+
+async function doClaim(recipient, wish, on) {
+  const me = session().name;
+  const draws = await getDraws();
+  if ((draws[me] || []).every((d) => d.drawn !== recipient)) throw new ApiError('Je hebt ' + recipient + ' niet (meer) getrokken');
+  let fail = null;
+  const file = await ghUpdate('claims.json', () => ({ claims: {} }), (f) => {
+    const claims = Object.assign({}, f.claims);
+    const list = Object.assign({}, claims[recipient]);
+    const cur = list[wish];
+    const curValid = cur && (draws[cur] || []).some((d) => d.drawn === recipient);
+    if (on) {
+      if (cur === me) return undefined;
+      if (curValid) { fail = 'Iemand anders haalt dit al'; return undefined; }
+      list[wish] = me;
+    } else {
+      if (cur !== me) return undefined;
+      delete list[wish];
+    }
+    claims[recipient] = list;
+    return { claims };
+  }, 'afvinken');
+  const state = await stateFor(me, draws, null, file.claims || {});
+  if (fail) { const e = new ApiError(fail); e.state = state; throw e; }
+  return state;
 }
 
 async function updateMe(change) {
@@ -251,7 +294,8 @@ const github = {
   },
   tourDone() { return updateMe((m) => { m.tour_done = true; }); },
   draw() { return doDraw(null); },
-  redraw(idx) { return doDraw(idx); }
+  redraw(idx) { return doDraw(idx); },
+  claim(recipient, wish, on) { return doClaim(recipient, wish, on); }
 };
 
 /* ---------------- demo-backend (localStorage) ---------------- */
@@ -270,7 +314,7 @@ const demo = {
   },
   save(db) { store.set('kerst-demo-db', JSON.stringify(db)); },
   stateFor(db, me) {
-    const list = (db.draws[me] || []).map((d) => ({ name: d.drawn, photo: db.members[d.drawn].photo, wishes: db.members[d.drawn].wishes, drawn_at: d.at }));
+    const list = (db.draws[me] || []).map((d) => ({ name: d.drawn, photo: db.members[d.drawn].photo, wishes: db.members[d.drawn].wishes, drawn_at: d.at, claims: claimsFor(db.claims || {}, db.draws, me, d.drawn) }));
     return { me: Object.assign({}, db.members[me]), names: DEMO_NAMES.slice(), draws: list };
   },
   async run(fn) {
@@ -315,6 +359,17 @@ const demo = {
       if (!p) return 'Er is geen andere naam meer over, je houdt ' + old;
       mine.splice(idx, 0, { drawn: p, at: new Date().toISOString() });
       db.draws[me] = mine;
+    });
+  },
+  claim(recipient, wish, on) {
+    return this.run((db, me) => {
+      const claims = db.claims = db.claims || {};
+      const list = claims[recipient] = claims[recipient] || {};
+      const cur = list[wish];
+      if (on) {
+        if (cur && cur !== me && (db.draws[cur] || []).some((d) => d.drawn === recipient)) return 'Iemand anders haalt dit al';
+        list[wish] = me;
+      } else if (cur === me) delete list[wish];
     });
   }
 };
@@ -420,6 +475,12 @@ const Header = ({ me, onMe, right }) => html`
       <${Avatar} name=${me.name} photo=${me.photo} size=${26} font=${12} />${me.name}
       <svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="${C.gold}" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9l-4-4L4 16z"></path></svg>
     </button>`}
+  </div>`;
+
+const PriceTag = ({ text }) => html`
+  <div style="flex: none; align-self: stretch; display: flex; align-items: center; justify-content: center; gap: 8px; height: 34px; border-radius: 99px; background: rgba(232,185,138,.14); border: 1px solid rgba(232,185,138,.45); color: ${C.cream}; font-size: 13px; font-weight: 600">
+    <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="${C.gold}" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12V4h8l10 10-8 8z"></path><circle cx="7.5" cy="7.5" r="1.5"></circle></svg>
+    <span>${text}</span>
   </div>`;
 
 const fmtDate = (iso) => { try { return new Date(iso).toLocaleDateString('nl-NL', { day: 'numeric', month: 'long' }); } catch (e) { return ''; } };
@@ -545,6 +606,24 @@ class App extends Component {
     });
   };
   toProfiel = () => { this.clearTimers(); this.setState({ screen: 'profiel', phase: 'shake', count: 0, mode: 'draw', sel: this.state.pickedIdx }); };
+  /* "Dit haal ik": meteen tonen, daarna de echte staat van de server overnemen */
+  toggleClaim = (recipient, wish, on) => {
+    const S = this.state;
+    if (S.claiming) return;
+    const draws = S.data.draws.map((d) => {
+      if (d.name !== recipient) return d;
+      const claims = Object.assign({}, d.claims);
+      if (on) claims[wish] = 'me'; else delete claims[wish];
+      return Object.assign({}, d, { claims });
+    });
+    this.setState({ claiming: wish, data: Object.assign({}, S.data, { draws }) });
+    api.claim(recipient, wish, on).then((data) => this.setState({ data, claiming: null })).catch((e) => {
+      this.setState({ claiming: null });
+      this.fail(e);
+      if (e.state) this.setState({ data: e.state });
+      else if (!e.session) api.state().then((data) => this.setState({ data })).catch(() => {});
+    });
+  };
   nextLot = () => { this.clearTimers(); this.setState({ count: 0, phase: 'shake', mode: 'draw', picked: '', potKey: this.state.potKey + 1 }); };
   redraw = () => this.setState({ sheet: false, screen: 'pot', count: 0, phase: 'shake', mode: 'redraw', picked: '' });
   cancelRedraw = () => this.setState({ screen: 'profiel', mode: 'draw', count: 0 });
@@ -635,6 +714,7 @@ class App extends Component {
     </div>
     ${S.editing ? html`<button type="button" onClick=${this.cancelEdit} aria-label="Terug zonder opslaan" style="flex: none; align-self: flex-start; width: 40px; height: 40px; border-radius: 50%; border: 1px solid ${C.line}; background: transparent; color: ${C.cream}; cursor: pointer; display: flex; align-items: center; justify-content: center"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"></path></svg></button>` : null}
   </div>
+  <${PriceTag} text=${html`Wensen tot maximaal <span style="color: ${C.gold}">€ ${MAX_PRICE}</span>`} />
   <div style="display: flex; flex-direction: column; gap: 8px">
     <div style="display: flex; justify-content: space-between; font-size: 13px; font-weight: 600"><span>Ingevuld · minimaal ${MIN_WISHES}</span><span style="color: ${C.gold}">${filled} / ${MAX_WISHES}</span></div>
     <div style="height: 6px; border-radius: 99px; background: ${C.line}; overflow: hidden"><div style="height: 100%; border-radius: 99px; background: ${C.cream}; transition: width .3s; width: ${filled * 100 / MAX_WISHES}%"></div></div>
@@ -776,6 +856,7 @@ class App extends Component {
     return html`
 <div style="position: absolute; inset: 0; padding: 52px 24px 24px; box-sizing: border-box; display: flex; flex-direction: column; gap: 14px; animation: fadein .35s both">
   <${Header} me=${S.data.me} onMe=${this.editWens} />
+  <${PriceTag} text=${html`Maximaal <span style="color: ${C.gold}">€ ${MAX_PRICE}</span> per cadeau`} />
   <div role="tablist" aria-label="Jouw getrokken namen" style="display: flex; gap: 8px">
     ${all.map((p, i) => html`<button type="button" role="tab" aria-selected=${i === sel} onClick=${() => this.setState({ sel: i })} style="flex: 1; min-width: 0; height: 46px; padding: 0 12px 0 6px; border-radius: 999px; border: 1px solid ${i === sel ? C.gold : C.line}; background: ${i === sel ? 'rgba(232,185,138,.18)' : 'transparent'}; color: ${C.cream}; font: 600 14px 'DM Sans', sans-serif; display: flex; align-items: center; gap: 8px; cursor: pointer; transition: background .2s, border-color .2s">
       <${Avatar} name=${p.name} photo=${p.photo} size=${34} font=${15} /><span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap">${p.name}</span></button>`)}
@@ -790,13 +871,24 @@ class App extends Component {
         Getrokken op ${fmtDate(d.drawn_at)}</span>
     </div>
   </div>
-  <h2 style="margin: 4px 0 0; font-size: 14px; font-weight: 600; color: ${C.rose}">Verlanglijstje van ${d.name}</h2>
+  <div style="display: flex; flex-direction: column; gap: 3px; margin-top: 2px">
+    <h2 style="margin: 0; font-size: 14px; font-weight: 600; color: ${C.cream}">Verlanglijstje van ${d.name}</h2>
+    ${wishes.length ? html`<p style="margin: 0; font-size: 12px; line-height: 1.4; color: ${C.rose}">Vink aan wat je haalt, dan ziet de ander die ${d.name} heeft het doorgestreept. ${d.name} zelf ziet niks.</p>` : null}
+  </div>
   ${wishes.length ? html`
   <ol key=${'list' + sel} style="flex: 1; min-height: 0; overflow-y: auto; margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px">
-    ${wishes.map((t, i) => html`
-      <li style="flex: none; display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 6px 12px; box-sizing: border-box; font-size: 15px; line-height: 1.35; background: rgba(0,0,0,.22); border: 1px solid ${C.line}; border-radius: 28px; overflow-wrap: anywhere; animation: cardin .4s ease-out ${0.1 + i * 0.04}s both">
-        <span style="flex: none; width: 24px; height: 24px; border-radius: 50%; border: 1px solid ${C.line}; color: ${C.gold}; font-size: 12px; font-weight: 600; display: flex; align-items: center; justify-content: center">${i + 1}</span>${t}
-      </li>`)}
+    ${wishes.map((t, i) => {
+      const who = (d.claims || {})[t], mine = who === 'me', other = who === 'other';
+      return html`
+      <li style="flex: none; display: flex; align-items: center; gap: 10px; min-height: 48px; padding: 6px 6px 6px 12px; box-sizing: border-box; font-size: 15px; line-height: 1.35; background: ${mine ? 'rgba(232,185,138,.14)' : 'rgba(0,0,0,.22)'}; border: 1px solid ${mine ? 'rgba(232,185,138,.5)' : C.line}; border-radius: 28px; overflow-wrap: anywhere; transition: background .2s, border-color .2s; animation: cardin .4s ease-out ${0.1 + i * 0.04}s both">
+        <span style="flex: none; width: 24px; height: 24px; border-radius: 50%; border: 1px solid ${C.line}; color: ${C.gold}; font-size: 12px; font-weight: 600; display: flex; align-items: center; justify-content: center">${i + 1}</span>
+        <span style="flex: 1; min-width: 0; transition: opacity .2s; text-decoration: ${who ? 'line-through' : 'none'}; text-decoration-color: ${C.gold}; text-decoration-thickness: 2px; opacity: ${who ? .6 : 1}">${t}</span>
+        ${other
+          ? html`<span style="flex: none; max-width: 92px; padding: 0 8px; font-size: 12px; font-weight: 600; line-height: 1.25; text-align: right; color: ${C.rose}">Iemand anders haalt dit</span>`
+          : html`<label style="flex: none; display: flex; align-items: center; gap: 7px; height: 36px; padding: 0 12px 0 9px; border-radius: 99px; border: 1px solid ${mine ? C.gold : C.line}; background: ${mine ? C.gold : 'transparent'}; color: ${mine ? C.wine : C.cream}; font-size: 12px; font-weight: 600; white-space: nowrap; cursor: pointer; transition: background .2s, color .2s, border-color .2s">
+              <input type="checkbox" checked=${mine} disabled=${S.claiming === t} onChange=${(e) => this.toggleClaim(d.name, t, e.target.checked)} style="width: 18px; height: 18px; margin: 0; accent-color: ${C.wine}; cursor: pointer" />Dit haal ik</label>`}
+      </li>`;
+    })}
   </ol>` : html`
   <div style="flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; text-align: center; padding: 0 20px; color: ${C.rose}">
     <${Bow} size=${70} />
